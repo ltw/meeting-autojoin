@@ -7,16 +7,17 @@ import re
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from EventKit import (
     EKEventStore,
     EKEntityTypeEvent,
-    EKAuthorizationStatusAuthorized,
     EKAuthorizationStatusFullAccess,
-    EKParticipantStatusDeclined,
+    EKParticipantStatusPending,
+    EKParticipantStatusAccepted,
+    EKParticipantStatusTentative,
 )
 from Foundation import NSDate, NSRunLoop
 
@@ -27,6 +28,18 @@ FIRE_WINDOW_SECONDS = 90
 IDLE_THRESHOLD_SECONDS = 180
 NOTIFIER_TIMEOUT_SECONDS = 60
 POLL_INTERVAL_SECONDS = 30
+ACCESS_REQUEST_TIMEOUT_SECONDS = 300
+
+ACCEPTABLE_STATUSES = {
+    EKParticipantStatusPending,
+    EKParticipantStatusAccepted,
+    EKParticipantStatusTentative,
+}
+
+ZOOM_URL_RE = re.compile(
+    r"https://[\w.-]*zoom\.us/j/\d+(?:\?[A-Za-z0-9_\-.&=%~+]+)?"
+)
+MEET_URL_RE = re.compile(r"https://meet\.google\.com/[a-z]{3,}-[a-z]{3,}-[a-z]{3,}")
 
 
 def log(msg: str) -> None:
@@ -45,7 +58,7 @@ def request_access(store: EKEventStore) -> bool:
     else:
         store.requestAccessToEntityType_completion_(EKEntityTypeEvent, handler)
 
-    deadline = time.time() + 30
+    deadline = time.time() + ACCESS_REQUEST_TIMEOUT_SECONDS
     while not done["finished"] and time.time() < deadline:
         NSRunLoop.currentRunLoop().runUntilDate_(
             NSDate.dateWithTimeIntervalSinceNow_(0.1)
@@ -53,15 +66,13 @@ def request_access(store: EKEventStore) -> bool:
     return done["ok"]
 
 
+def current_auth_status() -> int:
+    return EKEventStore.authorizationStatusForEntityType_(EKEntityTypeEvent)
+
+
 def ensure_authorized() -> EKEventStore:
     store = EKEventStore.alloc().init()
-    status = EKEventStore.authorizationStatusForEntityType_(EKEntityTypeEvent)
-    authorized_statuses = {EKAuthorizationStatusAuthorized}
-    try:
-        authorized_statuses.add(EKAuthorizationStatusFullAccess)
-    except NameError:
-        pass
-    if status in authorized_statuses:
+    if current_auth_status() == EKAuthorizationStatusFullAccess:
         return store
     if not request_access(store):
         sys.exit("Calendar access not granted. Approve in System Settings → Privacy & Security → Calendars.")
@@ -94,34 +105,37 @@ def idle_seconds() -> float:
     return int(match.group(1)) / 1_000_000_000
 
 
+def _strip_trailing_punctuation(url: str) -> str:
+    return url.rstrip(".,;:!?)]}'\"")
+
+
 def zoom_https_to_scheme(url: str) -> str:
     parsed = urlparse(url)
     conf_id = parsed.path.rstrip("/").split("/")[-1]
-    qs = parse_qs(parsed.query)
-    pwd = qs.get("pwd", [None])[0]
-    result = f"zoommtg://zoom.us/join?confno={conf_id}"
-    if pwd:
-        result += f"&pwd={pwd}"
-    return result
+    base = f"zoommtg://zoom.us/join?confno={conf_id}"
+    if parsed.query:
+        return f"{base}&{parsed.query}"
+    return base
 
 
 def find_meeting_url(event) -> tuple[str, str] | None:
-    candidates: list[str] = []
     url_obj = event.URL()
     if url_obj is not None:
-        candidates.append(str(url_obj.absoluteString()))
-    for field in (event.location(), event.notes()):
-        if field:
-            candidates.append(str(field))
+        url_str = str(url_obj.absoluteString())
+        if "zoom.us/j/" in url_str:
+            return ("Zoom", zoom_https_to_scheme(url_str))
+        if "meet.google.com/" in url_str:
+            return ("Meet", url_str)
 
-    haystack = "\n".join(candidates)
+    text_fields = [str(f) for f in (event.location(), event.notes()) if f]
+    haystack = "\n".join(text_fields)
 
-    zoom = re.search(r"https://[\w.-]*zoom\.us/j/\d+(?:\?[^\s<>\"]+)?", haystack)
+    zoom = ZOOM_URL_RE.search(haystack)
     if zoom:
-        return ("Zoom", zoom_https_to_scheme(zoom.group(0)))
-    meet = re.search(r"https://meet\.google\.com/[a-z\-]+", haystack)
+        return ("Zoom", zoom_https_to_scheme(_strip_trailing_punctuation(zoom.group(0))))
+    meet = MEET_URL_RE.search(haystack)
     if meet:
-        return ("Meet", meet.group(0))
+        return ("Meet", _strip_trailing_punctuation(meet.group(0)))
     return None
 
 
@@ -131,7 +145,7 @@ def am_i_accepted(event) -> bool:
     attendees = event.attendees() or []
     for a in attendees:
         if a.isCurrentUser():
-            return a.participantStatus() != EKParticipantStatusDeclined
+            return a.participantStatus() in ACCEPTABLE_STATUSES
     return True
 
 
@@ -151,7 +165,7 @@ def prompt_and_join(title: str, label: str, url: str) -> None:
         capture_output=True, text=True,
     )
     action = result.stdout.strip()
-    if action in ("Join", "@ACTIONCLICKED", "@CONTENTCLICKED"):
+    if action in ("Join", "@CONTENTCLICKED"):
         log(f"joining: {url}")
         subprocess.run(["open", url], check=False)
     else:
@@ -159,6 +173,11 @@ def prompt_and_join(title: str, label: str, url: str) -> None:
 
 
 def tick(store: EKEventStore, state: dict) -> None:
+    status = current_auth_status()
+    if status != EKAuthorizationStatusFullAccess:
+        log(f"calendar access lost (status={status}), exiting for launchd restart")
+        sys.exit(1)
+
     idle = idle_seconds()
     if idle > IDLE_THRESHOLD_SECONDS:
         log(f"idle {idle:.0f}s, skipping tick")
@@ -172,9 +191,10 @@ def tick(store: EKEventStore, state: dict) -> None:
     now_ts = time.time()
     for event in events:
         event_id = str(event.eventIdentifier())
-        if event_id in state:
-            continue
         start_ts = event.startDate().timeIntervalSince1970()
+        state_key = f"{event_id}:{int(start_ts)}"
+        if state_key in state:
+            continue
         seconds_until = start_ts - now_ts
         if seconds_until > FIRE_WINDOW_SECONDS or seconds_until < -60:
             continue
@@ -185,7 +205,7 @@ def tick(store: EKEventStore, state: dict) -> None:
             continue
         label, url = meeting
         title = str(event.title() or "(no title)")
-        state[event_id] = now_ts
+        state[state_key] = now_ts
         save_state(state)
         prompt_and_join(title, label, url)
 
@@ -197,6 +217,8 @@ def main() -> None:
     while True:
         try:
             tick(store, state)
+        except SystemExit:
+            raise
         except Exception as e:
             log(f"tick error: {e!r}")
         time.sleep(POLL_INTERVAL_SECONDS)
