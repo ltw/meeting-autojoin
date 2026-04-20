@@ -1,0 +1,2 @@
+pyobjc-framework-EventKit>=10.0
+pyobjc-framework-Cocoa>=10.0
