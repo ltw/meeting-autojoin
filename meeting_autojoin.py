@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Watch macOS Calendar and prompt to join Zoom/Meet meetings."""
 from __future__ import annotations
 
 import json
@@ -25,12 +24,18 @@ CACHE_DIR = Path.home() / ".cache" / "meeting-autojoin"
 STATE_FILE = CACHE_DIR / "fired.json"
 
 FIRE_WINDOW_SECONDS = 90
+QUERY_LOOKBACK_SECONDS = 30
+QUERY_LOOKAHEAD_BUFFER_SECONDS = 60
+MISSED_MEETING_GRACE_SECONDS = 60
 IDLE_THRESHOLD_SECONDS = 180
 NOTIFIER_TIMEOUT_SECONDS = 60
 POLL_INTERVAL_SECONDS = 30
 ACCESS_REQUEST_TIMEOUT_SECONDS = 300
+RUNLOOP_POLL_SECONDS = 0.1
+STATE_TTL_SECONDS = 24 * 3600
+HEARTBEAT_TICKS = 20
 
-ACCEPTABLE_STATUSES = {
+JOINABLE_STATUSES = {
     EKParticipantStatusPending,
     EKParticipantStatusAccepted,
     EKParticipantStatusTentative,
@@ -40,18 +45,21 @@ ZOOM_URL_RE = re.compile(
     r"https://[\w.-]*zoom\.us/j/\d+(?:\?[A-Za-z0-9_\-.&=%~+]+)?"
 )
 MEET_URL_RE = re.compile(r"https://meet\.google\.com/[a-z]{3,}-[a-z]{3,}-[a-z]{3,}")
+TRAILING_PUNCTUATION = ".,;:!?)]}'\""
 
 
-def log(msg: str) -> None:
+def log(msg):
     print(f"[{datetime.now().isoformat(timespec='seconds')}] {msg}", flush=True)
 
 
-def request_access(store: EKEventStore) -> bool:
-    done = {"ok": False, "finished": False}
+def request_access(store):
+    granted = False
+    finished = False
 
-    def handler(granted, error):
-        done["ok"] = bool(granted)
-        done["finished"] = True
+    def handler(g, _error):
+        nonlocal granted, finished
+        granted = bool(g)
+        finished = True
 
     if hasattr(store, "requestFullAccessToEventsWithCompletion_"):
         store.requestFullAccessToEventsWithCompletion_(handler)
@@ -59,27 +67,26 @@ def request_access(store: EKEventStore) -> bool:
         store.requestAccessToEntityType_completion_(EKEntityTypeEvent, handler)
 
     deadline = time.time() + ACCESS_REQUEST_TIMEOUT_SECONDS
-    while not done["finished"] and time.time() < deadline:
+    while not finished and time.time() < deadline:
         NSRunLoop.currentRunLoop().runUntilDate_(
-            NSDate.dateWithTimeIntervalSinceNow_(0.1)
+            NSDate.dateWithTimeIntervalSinceNow_(RUNLOOP_POLL_SECONDS)
         )
-    return done["ok"]
+    return granted
 
 
-def current_auth_status() -> int:
-    return EKEventStore.authorizationStatusForEntityType_(EKEntityTypeEvent)
-
-
-def ensure_authorized() -> EKEventStore:
+def ensure_authorized():
     store = EKEventStore.alloc().init()
-    if current_auth_status() == EKAuthorizationStatusFullAccess:
+    status = EKEventStore.authorizationStatusForEntityType_(EKEntityTypeEvent)
+    if status == EKAuthorizationStatusFullAccess:
         return store
     if not request_access(store):
         sys.exit("Calendar access not granted. Approve in System Settings → Privacy & Security → Calendars.")
+    # Refresh the store so event queries pick up the freshly granted permission.
+    store.reset()
     return store
 
 
-def load_state() -> dict:
+def load_state():
     if not STATE_FILE.exists():
         return {}
     try:
@@ -88,14 +95,19 @@ def load_state() -> dict:
         return {}
 
 
-def save_state(state: dict) -> None:
+def prune_state(state):
+    cutoff = time.time() - STATE_TTL_SECONDS
+    for k in [k for k, v in state.items() if v <= cutoff]:
+        del state[k]
+
+
+def save_state(state):
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cutoff = time.time() - 86400
-    pruned = {k: v for k, v in state.items() if v > cutoff}
-    STATE_FILE.write_text(json.dumps(pruned))
+    prune_state(state)
+    STATE_FILE.write_text(json.dumps(state))
 
 
-def idle_seconds() -> float:
+def idle_seconds():
     out = subprocess.check_output(
         ["ioreg", "-c", "IOHIDSystem"], text=True, stderr=subprocess.DEVNULL
     )
@@ -105,11 +117,8 @@ def idle_seconds() -> float:
     return int(match.group(1)) / 1_000_000_000
 
 
-def _strip_trailing_punctuation(url: str) -> str:
-    return url.rstrip(".,;:!?)]}'\"")
-
-
-def zoom_https_to_scheme(url: str) -> str:
+def zoom_https_to_scheme(url):
+    url = url.rstrip(TRAILING_PUNCTUATION)
     parsed = urlparse(url)
     conf_id = parsed.path.rstrip("/").split("/")[-1]
     base = f"zoommtg://zoom.us/join?confno={conf_id}"
@@ -119,6 +128,7 @@ def zoom_https_to_scheme(url: str) -> str:
 
 
 def find_meeting_url(event) -> tuple[str, str] | None:
+    url_str = None
     url_obj = event.URL()
     if url_obj is not None:
         url_str = str(url_obj.absoluteString())
@@ -127,36 +137,35 @@ def find_meeting_url(event) -> tuple[str, str] | None:
         if "meet.google.com/" in url_str:
             return ("Meet", url_str)
 
-    text_fields = [str(f) for f in (event.location(), event.notes()) if f]
+    text_fields = [str(f) for f in (url_str, event.location(), event.notes()) if f]
     haystack = "\n".join(text_fields)
 
     zoom = ZOOM_URL_RE.search(haystack)
     if zoom:
-        return ("Zoom", zoom_https_to_scheme(_strip_trailing_punctuation(zoom.group(0))))
+        return ("Zoom", zoom_https_to_scheme(zoom.group(0)))
     meet = MEET_URL_RE.search(haystack)
     if meet:
-        return ("Meet", _strip_trailing_punctuation(meet.group(0)))
+        return ("Meet", meet.group(0).rstrip(TRAILING_PUNCTUATION))
     return None
 
 
-def am_i_accepted(event) -> bool:
+def should_attend(event):
     if not event.hasAttendees():
         return True
-    attendees = event.attendees() or []
-    for a in attendees:
+    for a in event.attendees() or []:
         if a.isCurrentUser():
-            return a.participantStatus() in ACCEPTABLE_STATUSES
+            return a.participantStatus() in JOINABLE_STATUSES
     return True
 
 
-def prompt_and_join(title: str, label: str, url: str) -> None:
+def prompt_and_join(title, label, url):
     log(f"prompting for {label}: {title}")
     result = subprocess.run(
         [
             "terminal-notifier",
             "-title", f"Join {label}?",
             "-subtitle", title,
-            "-message", "Click to join. Ignoring in 60s.",
+            "-message", f"Click to join. Ignoring in {NOTIFIER_TIMEOUT_SECONDS}s.",
             "-timeout", str(NOTIFIER_TIMEOUT_SECONDS),
             "-actions", "Join",
             "-closeLabel", "Skip",
@@ -172,55 +181,74 @@ def prompt_and_join(title: str, label: str, url: str) -> None:
         log(f"skipped (action={action!r})")
 
 
-def tick(store: EKEventStore, state: dict) -> None:
-    status = current_auth_status()
-    if status != EKAuthorizationStatusFullAccess:
-        log(f"calendar access lost (status={status}), exiting for launchd restart")
+def meeting_to_fire(event, state, now_ts):
+    event_id = str(event.eventIdentifier())
+    start_ts = event.startDate().timeIntervalSince1970()
+    state_key = f"{event_id}:{int(start_ts)}"
+    if state_key in state:
+        return None
+    seconds_until = start_ts - now_ts
+    if seconds_until > FIRE_WINDOW_SECONDS:
+        return None
+    if seconds_until < -MISSED_MEETING_GRACE_SECONDS:
+        return None
+    if not should_attend(event):
+        return None
+    meeting = find_meeting_url(event)
+    if not meeting:
+        return None
+    return state_key, meeting
+
+
+def fetch_events_in_window(store):
+    start = NSDate.dateWithTimeIntervalSinceNow_(-QUERY_LOOKBACK_SECONDS)
+    end = NSDate.dateWithTimeIntervalSinceNow_(
+        FIRE_WINDOW_SECONDS + QUERY_LOOKAHEAD_BUFFER_SECONDS
+    )
+    predicate = store.predicateForEventsWithStartDate_endDate_calendars_(start, end, None)
+    return store.eventsMatchingPredicate_(predicate) or []
+
+
+def tick(store, state, tick_count):
+    # Re-check auth each tick so revocation exits promptly and launchd restarts
+    # us, rather than silently logging query errors forever.
+    if EKEventStore.authorizationStatusForEntityType_(EKEntityTypeEvent) != EKAuthorizationStatusFullAccess:
+        log("calendar access lost, exiting for launchd restart")
         sys.exit(1)
 
     idle = idle_seconds()
     if idle > IDLE_THRESHOLD_SECONDS:
-        log(f"idle {idle:.0f}s, skipping tick")
+        if tick_count % HEARTBEAT_TICKS == 0:
+            log(f"idle {idle:.0f}s, not prompting")
         return
 
-    start = NSDate.dateWithTimeIntervalSinceNow_(-30)
-    end = NSDate.dateWithTimeIntervalSinceNow_(FIRE_WINDOW_SECONDS + 60)
-    predicate = store.predicateForEventsWithStartDate_endDate_calendars_(start, end, None)
-    events = store.eventsMatchingPredicate_(predicate) or []
+    events = fetch_events_in_window(store)
+    if tick_count % HEARTBEAT_TICKS == 0:
+        log(f"heartbeat: {len(events)} event(s) in query window")
 
     now_ts = time.time()
     for event in events:
-        event_id = str(event.eventIdentifier())
-        start_ts = event.startDate().timeIntervalSince1970()
-        state_key = f"{event_id}:{int(start_ts)}"
-        if state_key in state:
+        fired = meeting_to_fire(event, state, now_ts)
+        if not fired:
             continue
-        seconds_until = start_ts - now_ts
-        if seconds_until > FIRE_WINDOW_SECONDS or seconds_until < -60:
-            continue
-        if not am_i_accepted(event):
-            continue
-        meeting = find_meeting_url(event)
-        if not meeting:
-            continue
-        label, url = meeting
+        state_key, (label, url) = fired
         title = str(event.title() or "(no title)")
-        state[state_key] = now_ts
-        save_state(state)
         prompt_and_join(title, label, url)
+        state[state_key] = time.time()
+        save_state(state)
 
 
-def main() -> None:
+def main():
     store = ensure_authorized()
     state = load_state()
     log("started")
+    tick_count = 0
     while True:
         try:
-            tick(store, state)
-        except SystemExit:
-            raise
+            tick(store, state, tick_count)
         except Exception as e:
             log(f"tick error: {e!r}")
+        tick_count += 1
         time.sleep(POLL_INTERVAL_SECONDS)
 
 

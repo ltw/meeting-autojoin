@@ -37,12 +37,7 @@ Logs at `~/Library/Logs/meeting-autojoin.log`.
 
 ## Knobs
 
-Edit constants at the top of `meeting_autojoin.py`:
-
-- `FIRE_WINDOW_SECONDS` (default 90): how early to prompt before start.
-- `IDLE_THRESHOLD_SECONDS` (default 180): skip prompts if idle longer than this.
-- `NOTIFIER_TIMEOUT_SECONDS` (default 60): how long the notification sits before auto-dismissing.
-- `POLL_INTERVAL_SECONDS` (default 30): how often to check.
+Timing, idle threshold, and notification behavior are tunable constants at the top of `meeting_autojoin.py`. Edit there.
 
 ## Uninstall
 
