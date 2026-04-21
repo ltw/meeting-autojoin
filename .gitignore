@@ -1,3 +1,7 @@
 .venv/
 __pycache__/
 *.pyc
+
+# rendered plist from install.sh (user-specific paths)
+/*.plist
+!*.plist.template

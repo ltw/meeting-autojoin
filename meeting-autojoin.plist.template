@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>io.ltw.meeting-autojoin</string>
+    <string>__LABEL__</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/lucaswillett/projects/mine/meeting-autojoin/.venv/bin/python</string>
-        <string>/Users/lucaswillett/projects/mine/meeting-autojoin/meeting_autojoin.py</string>
+        <string>__PROJECT_DIR__/.venv/bin/python</string>
+        <string>__PROJECT_DIR__/meeting_autojoin.py</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

@@ -19,6 +19,8 @@ from EventKit import (
 )
 from Foundation import NSDate, NSRunLoop
 
+CONFIG_DIR = Path.home() / ".config" / "meeting-autojoin"
+CONFIG_FILE = CONFIG_DIR / "config.json"
 CACHE_DIR = Path.home() / ".cache" / "meeting-autojoin"
 STATE_FILE = CACHE_DIR / "fired.json"
 
@@ -39,14 +41,6 @@ JOINABLE_STATUSES = {
     EKParticipantStatusTentative,
 }
 
-# Only watch these (calendar_title, source_title) pairs. Two-tuple because the
-# same title can appear in multiple sources (e.g. "Lucas Willett" in both Google
-# and fastmail).
-ALLOWED_CALENDARS = {
-    ("Lucas Willett", "Google"),
-    ("Lucas Willett", "ltw@fastmail.com calendars"),
-    ("Personal", "ltw@fastmail.com calendars"),
-}
 
 ZOOM_URL_RE = re.compile(
     r"https://[\w.-]*zoom\.us/j/\d+(?:\?[A-Za-z0-9_\-.&=%~+]+)?"
@@ -204,18 +198,38 @@ def prompt_and_join(title, meeting):
         log(f"skipped (output={stdout.strip()!r})")
 
 
-def allowed_calendars(store):
-    return [
-        c for c in store.calendarsForEntityType_(EKEntityTypeEvent)
-        if (str(c.title()), str(c.source().title())) in ALLOWED_CALENDARS
-    ]
+def load_config():
+    if not CONFIG_FILE.exists():
+        return {}
+    try:
+        return json.loads(CONFIG_FILE.read_text())
+    except json.JSONDecodeError as e:
+        log(f"config parse error: {e}; ignoring config")
+        return {}
 
 
-def fetch_events_in_window(store):
+def _calendar_matches(cal, entry):
+    if str(cal.title()) != entry["title"]:
+        return False
+    if "source" in entry and str(cal.source().title()) != entry["source"]:
+        return False
+    return True
+
+
+def allowed_calendars(store, config):
+    """Return calendars matching config['allowed_calendars'], or all if unset."""
+    all_cals = list(store.calendarsForEntityType_(EKEntityTypeEvent))
+    allowlist = config.get("allowed_calendars")
+    if not allowlist:
+        return all_cals
+    return [c for c in all_cals if any(_calendar_matches(c, e) for e in allowlist)]
+
+
+def fetch_events_in_window(store, config):
     start = NSDate.dateWithTimeIntervalSinceNow_(-QUERY_LOOKBACK_SECONDS)
     end = NSDate.dateWithTimeIntervalSinceNow_(FIRE_WINDOW_SECONDS + QUERY_LOOKAHEAD_BUFFER_SECONDS)
     predicate = store.predicateForEventsWithStartDate_endDate_calendars_(
-        start, end, allowed_calendars(store)
+        start, end, allowed_calendars(store, config)
     )
     return store.eventsMatchingPredicate_(predicate) or []
 
@@ -226,14 +240,14 @@ def check_auth_or_exit():
         sys.exit(1)
 
 
-def tick(store, state, tick_count):
+def tick(store, state, config, tick_count):
     idle = idle_seconds()
     if idle > IDLE_THRESHOLD_SECONDS:
         if tick_count % LOG_EVERY_N_TICKS == 0:
             log(f"idle {idle:.0f}s, not prompting")
         return
 
-    events = fetch_events_in_window(store)
+    events = fetch_events_in_window(store, config)
     if tick_count % LOG_EVERY_N_TICKS == 0:
         log(f"heartbeat: {len(events)} event(s) in query window")
 
@@ -256,18 +270,29 @@ def tick(store, state, tick_count):
 def main():
     store = ensure_authorized()
     state = load_state()
-    cals = allowed_calendars(store)
-    log(f"started; watching {len(cals)} calendar(s): {[str(c.title()) for c in cals]}")
+    config = load_config()
+    cals = allowed_calendars(store, config)
+    scope = "(all calendars)" if not config.get("allowed_calendars") else [str(c.title()) for c in cals]
+    log(f"started; watching {len(cals)} calendar(s): {scope}")
     tick_count = 0
     while True:
         check_auth_or_exit()
         try:
-            tick(store, state, tick_count)
+            tick(store, state, config, tick_count)
         except Exception as e:
             log(f"tick error: {e!r}")
         tick_count += 1
         time.sleep(POLL_INTERVAL_SECONDS)
 
 
+def list_calendars():
+    store = ensure_authorized()
+    for c in store.calendarsForEntityType_(EKEntityTypeEvent):
+        print(f'{{"title": {json.dumps(str(c.title()))}, "source": {json.dumps(str(c.source().title()))}}}')
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1 and sys.argv[1] == "--list-calendars":
+        list_calendars()
+    else:
+        main()
