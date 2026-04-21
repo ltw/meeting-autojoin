@@ -39,6 +39,15 @@ JOINABLE_STATUSES = {
     EKParticipantStatusTentative,
 }
 
+# Only watch these (calendar_title, source_title) pairs. Two-tuple because the
+# same title can appear in multiple sources (e.g. "Lucas Willett" in both Google
+# and fastmail).
+ALLOWED_CALENDARS = {
+    ("Lucas Willett", "Google"),
+    ("Lucas Willett", "ltw@fastmail.com calendars"),
+    ("Personal", "ltw@fastmail.com calendars"),
+}
+
 ZOOM_URL_RE = re.compile(
     r"https://[\w.-]*zoom\.us/j/\d+(?:\?[A-Za-z0-9_\-.&=%~+]+)?"
 )
@@ -195,10 +204,19 @@ def prompt_and_join(title, meeting):
         log(f"skipped (output={stdout.strip()!r})")
 
 
+def allowed_calendars(store):
+    return [
+        c for c in store.calendarsForEntityType_(EKEntityTypeEvent)
+        if (str(c.title()), str(c.source().title())) in ALLOWED_CALENDARS
+    ]
+
+
 def fetch_events_in_window(store):
     start = NSDate.dateWithTimeIntervalSinceNow_(-QUERY_LOOKBACK_SECONDS)
     end = NSDate.dateWithTimeIntervalSinceNow_(FIRE_WINDOW_SECONDS + QUERY_LOOKAHEAD_BUFFER_SECONDS)
-    predicate = store.predicateForEventsWithStartDate_endDate_calendars_(start, end, None)
+    predicate = store.predicateForEventsWithStartDate_endDate_calendars_(
+        start, end, allowed_calendars(store)
+    )
     return store.eventsMatchingPredicate_(predicate) or []
 
 
@@ -238,7 +256,8 @@ def tick(store, state, tick_count):
 def main():
     store = ensure_authorized()
     state = load_state()
-    log("started")
+    cals = allowed_calendars(store)
+    log(f"started; watching {len(cals)} calendar(s): {[str(c.title()) for c in cals]}")
     tick_count = 0
     while True:
         check_auth_or_exit()
