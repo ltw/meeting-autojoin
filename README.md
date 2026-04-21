@@ -29,8 +29,8 @@ If you missed the prompt: System Settings → Privacy & Security → Calendars �
 **4. Install as launchd agent.**
 
 ```
-cp com.lucas.meeting-autojoin.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/com.lucas.meeting-autojoin.plist
+cp io.ltw.meeting-autojoin.plist ~/Library/LaunchAgents/
+launchctl load ~/Library/LaunchAgents/io.ltw.meeting-autojoin.plist
 ```
 
 Logs at `~/Library/Logs/meeting-autojoin.log`.
@@ -42,8 +42,8 @@ Timing, idle threshold, and notification behavior are tunable constants at the t
 ## Uninstall
 
 ```
-launchctl unload ~/Library/LaunchAgents/com.lucas.meeting-autojoin.plist
-rm ~/Library/LaunchAgents/com.lucas.meeting-autojoin.plist
+launchctl unload ~/Library/LaunchAgents/io.ltw.meeting-autojoin.plist
+rm ~/Library/LaunchAgents/io.ltw.meeting-autojoin.plist
 ```
 
 ## Caveat: launchd + TCC

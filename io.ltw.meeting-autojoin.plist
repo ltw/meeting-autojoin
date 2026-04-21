@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.lucas.meeting-autojoin</string>
+    <string>io.ltw.meeting-autojoin</string>
     <key>ProgramArguments</key>
     <array>
         <string>/Users/lucaswillett/projects/mine/meeting-autojoin/.venv/bin/python</string>
