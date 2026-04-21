@@ -170,30 +170,29 @@ def meeting_for(event, now_ts):
 
 def prompt_and_join(title, meeting):
     log(f"prompting for {meeting.platform}: {title}")
+    script = (
+        f"display dialog {json.dumps(title)} "
+        f"with title {json.dumps(f'Join {meeting.platform}?')} "
+        f'buttons {{"Skip", "Join"}} default button "Join" '
+        f"with icon note giving up after {NOTIFIER_TIMEOUT_SECONDS}"
+    )
     try:
         result = subprocess.run(
-            [
-                "terminal-notifier",
-                "-title", f"Join {meeting.platform}?",
-                "-subtitle", title,
-                "-message", f"Click to join. Ignoring in {NOTIFIER_TIMEOUT_SECONDS}s.",
-                "-timeout", str(NOTIFIER_TIMEOUT_SECONDS),
-                "-actions", "Join",
-                "-closeLabel", "Skip",
-                "-sound", "Ping",
-            ],
+            ["osascript", "-e", script],
             capture_output=True, text=True,
             timeout=NOTIFIER_TIMEOUT_SECONDS + 10,
         )
     except subprocess.TimeoutExpired:
-        log("notifier hung past timeout, giving up on this meeting")
+        log("dialog hung past timeout, giving up on this meeting")
         return
-    action = result.stdout.strip()
-    if action in ("Join", "@CONTENTCLICKED"):
+    stdout = result.stdout
+    if "gave up:true" in stdout:
+        log("dialog timed out, skipped")
+    elif "button returned:Join" in stdout:
         log(f"joining: {meeting.url}")
         subprocess.run(["open", meeting.url], check=False)
     else:
-        log(f"skipped (action={action!r})")
+        log(f"skipped (output={stdout.strip()!r})")
 
 
 def fetch_events_in_window(store):
