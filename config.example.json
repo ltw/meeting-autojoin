@@ -1,6 +1,6 @@
 {
   "allowed_calendars": [
-    {"title": "My Work Calendar"},
+    {"title": "Work Calendar"},
     {"title": "Personal", "source": "iCloud"}
   ]
 }

@@ -1,18 +1,19 @@
 # meeting-autojoin
 
-Background agent that pops a modal dialog before Zoom/Meet calls start. Click Join, the meeting opens. Skips prompts when you're idle.
+For all the folks who love getting in the zone, and hate getting back out.
 
-Reads events via EventKit, so it sees whatever Calendar.app sees (Google, iCloud, Exchange). No OAuth.
+This is a background agent that keeps an eye on your Calendar.app and pops up a modal dialog before a Zoom or Google Meet call. You click Join, the meeting opens. It skips prompts if you're not currently active on your computer.
 
 ## Setup
 
 ```
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/python meeting_autojoin.py
+source .venv/bin/activate
+pip install -r requirements.txt
+python meeting_autojoin.py
 ```
 
-Approve the Calendar permission prompt. Ctrl-C once you see `started`.
+Please make sure to approve the Calendar permission prompt, then Ctrl-C once you see `started`.
 
 Then install the launchd agent:
 
@@ -26,10 +27,10 @@ Logs land at `~/Library/Logs/meeting-autojoin.log`.
 
 ## Config (optional)
 
-By default every calendar Calendar.app has is watched — including noisy ones like Holidays and Birthdays. To restrict:
+By default every calendar Calendar.app has is watched — including (likely) meeting-less ones like Holidays and Birthdays. To restrict:
 
 ```
-.venv/bin/python meeting_autojoin.py --list-calendars
+python meeting_autojoin.py --list-calendars
 ```
 
 Drop the JSON lines you want into `~/Library/Application Support/meeting-autojoin/config.json`:
@@ -43,7 +44,7 @@ Drop the JSON lines you want into `~/Library/Application Support/meeting-autojoi
 }
 ```
 
-`source` only needed to disambiguate duplicates.
+`source` is only needed to disambiguate duplicate calendar names.
 
 ## Uninstall
 

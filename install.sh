@@ -1,5 +1,4 @@
 #!/bin/bash
-# Render the plist template with your paths and install it as a launchd agent.
 set -euo pipefail
 
 LABEL="${LABEL:-meeting-autojoin}"
