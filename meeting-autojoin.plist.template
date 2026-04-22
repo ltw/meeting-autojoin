@@ -11,14 +11,12 @@
     </array>
     <key>RunAtLoad</key>
     <true/>
-    <!-- KeepAlive pairs with sys.exit(1) on calendar-permission loss:
-         the script exits, launchd restarts it, and auth is re-checked on boot. -->
     <key>KeepAlive</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/Users/lucaswillett/Library/Logs/meeting-autojoin.log</string>
+    <string>__HOME__/Library/Logs/meeting-autojoin.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/lucaswillett/Library/Logs/meeting-autojoin.log</string>
+    <string>__HOME__/Library/Logs/meeting-autojoin.log</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
